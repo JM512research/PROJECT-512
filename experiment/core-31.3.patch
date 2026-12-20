@@ -1,0 +1,601 @@
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -317,6 +317,11 @@
+     bitcoin_node
+     $<TARGET_NAME_IF_EXISTS:bitcoin_wallet>
+   )
++  if(PQ154_RUST)
++    target_link_libraries(bitcoind "${CMAKE_BINARY_DIR}/../rust/target/release/libpq154.a" gcc_s util rt pthread m dl c)
++  else()
++    target_link_libraries(bitcoind "${CMAKE_BINARY_DIR}/../sqi/libpq149.a" m)
++  endif()
+   install_binary_component(bitcoind HAS_MANPAGE)
+ endif()
+ if(ENABLE_IPC AND BUILD_DAEMON)
+--- a/src/bitcoind.cpp
++++ b/src/bitcoind.cpp
+@@ -136,7 +136,7 @@
+ {
+     // Process help and version before taking care about datadir
+     if (HelpRequested(args) || args.GetBoolArg("-version", false)) {
+-        std::string strUsage = CLIENT_NAME " daemon version " + FormatFullVersion();
++        std::string strUsage = CLIENT_NAME " daemon version " + FormatFullVersion() + " [PQ154-regtest]";
+         if (const char* exe_name{init.exeName()}) {
+             strUsage += " ";
+             strUsage += exe_name;
+@@ -279,6 +279,17 @@
+     // Process early info return commands such as -help or -version
+     if (ProcessInitCommands(*init, args)) return EXIT_SUCCESS;
+ 
++    // Two local-only peers inside an isolated network namespace. Lab builds only.
++    const auto binds = args.GetArgs("-bind");
++    if (args.GetChainType() != ChainType::REGTEST || !args.IsArgSet("-datadir") ||
++        binds.size() != 1 || (binds[0] != "127.0.0.1:19481" && binds[0] != "127.0.0.1:19482") ||
++        args.GetArgs("-connect") != std::vector<std::string>{"0"} ||
++        args.GetBoolArg("-acceptnonstdtxn", true) || args.GetBoolArg("-dnsseed", true) ||
++        args.GetBoolArg("-fixedseeds", true) || args.GetBoolArg("-discover", true) ||
++        args.GetBoolArg("-coinstatsindex", false) || args.GetBoolArg("-prune", false)) {
++        InitError(Untranslated("PQ154 requires the isolated regtest launcher"));
++        return EXIT_FAILURE;
++    }
+     // Start application
+     if (!AppInit(node) || !Assert(node.shutdown_signal)->wait()) {
+         node.exit_status = EXIT_FAILURE;
+--- a/src/coins.cpp
++++ b/src/coins.cpp
+@@ -139,14 +139,55 @@
+     }
+ }
+ 
+-void AddCoins(CCoinsViewCache& cache, const CTransaction &tx, int nHeight, bool check_for_overwrite) {
++// Shared by block connection, replay and the temporary mempool view.
++Coin Coin::FromTx(const CTransaction& tx, size_t i, int height, const Coin* parent)
++{
++    Coin coin(tx.vout.at(i), height, tx.IsCoinBase());
++    if (IsPQ154(coin.out)) {
++        if (tx.vout.size() == 2 && tx.vin.size() == 1) {
++            const auto& ws = tx.vin[0].scriptWitness.stack;
++            if (ws.size() == 3 && ws[i].size() == coin.TailSize()) coin.pq149_tail = ws[i];
++        }
++        return coin;
++    }
++    if (Inherits(tx)) {
++        const auto& ws = tx.vin[0].scriptWitness.stack;
++        if (i == 0 && ws.size() == 2 && ws[0].size() == 114) coin.pq149_tail = ws[0];
++        if (i == 1 && parent) coin.pq149_tail = parent->PQKey();
++        return coin;
++    }
++    if (tx.vout.size() == 2 && IsLongPQ(tx.vout[0]) && IsLongPQ(tx.vout[1]) && tx.vin.size() == 1) {
++        const auto& ws = tx.vin[0].scriptWitness.stack;
++        if (ws.size() == 3 && ws[i].size() == 97) coin.pq149_tail = ws[i];
++        return coin;
++    }
++    if (i != 0 || !IsLongPQ(coin.out)) return coin;
++    if (tx.IsCoinBase() || tx.vin.size() != 1) return coin;
++    if (tx.vout.size() == 2) { // P2WPKH entry. Output metadata is signed under ALL.
++        const auto& metadata = tx.vout[1].scriptPubKey;
++        if (tx.vout[1].nValue == 0 && metadata.size() == 100 && metadata[0] == OP_RETURN &&
++            metadata[1] == OP_PUSHDATA1 && metadata[2] == 97) {
++            coin.pq149_tail.assign(metadata.begin() + 3, metadata.end());
++        }
++    } else if (tx.vout.size() == 1) {
++        const auto& w = tx.vin.front().scriptWitness.stack;
++        if (w.size() == 2 && w[0].size() == 97 && w[1].size() == 306) {
++            coin.pq149_tail = w[0]; // SQIsign III transfer
++        } else if (w.size() == 2 && w[0].size() == 64 && w[1].size() == 98 && w[1][0] == ANNEX_TAG) {
++            coin.pq149_tail.assign(w[1].begin() + 1, w[1].end()); // Taproot key path
++        }
++    }
++    return coin;
++}
++
++void AddCoins(CCoinsViewCache& cache, const CTransaction &tx, int nHeight, bool check_for_overwrite, const Coin* parent) {
+     bool fCoinbase = tx.IsCoinBase();
+     const Txid& txid = tx.GetHash();
+     for (size_t i = 0; i < tx.vout.size(); ++i) {
+         bool overwrite = check_for_overwrite ? cache.HaveCoin(COutPoint(txid, i)) : fCoinbase;
+         // Coinbase transactions can always be overwritten, in order to correctly
+         // deal with the pre-BIP30 occurrences of duplicate coinbase transactions.
+-        cache.AddCoin(COutPoint(txid, i), Coin(tx.vout[i], nHeight, fCoinbase), overwrite);
++        cache.AddCoin(COutPoint(txid, i), Coin::FromTx(tx, i, nHeight, parent), overwrite);
+     }
+ }
+ 
+--- a/src/coins.h
++++ b/src/coins.h
+@@ -37,6 +37,63 @@
+     //! unspent transaction output
+     CTxOut out;
+ 
++    // PQ-153 lab. The change marker CR is not part of a public key.
++    std::vector<unsigned char> pq149_tail;
++    static bool IsLongPQ(const CTxOut& o) {
++        const auto& p = o.scriptPubKey;
++        return p.size() == 34 && p[0] == OP_7 && p[1] == 32;
++    }
++    static bool IsShortPQ(const CTxOut& o) {
++        const auto& p = o.scriptPubKey;
++        return p.size() == 17 && p[0] == OP_7 && p[1] == 15;
++    }
++    static bool IsChangePQ(const CTxOut& o) {
++        const auto& p = o.scriptPubKey;
++        return p.size() == 4 && p[0] == OP_7 && p[1] == 2 && p[2] == 'C' && p[3] == 'R';
++    }
++    // Two explicit fresh keys. The 2-byte case is only a locator.
++    static bool IsPrefix154(const CTxOut& o) {
++        const auto& p = o.scriptPubKey;
++        return p.size() == 4 && p[0] == OP_8 && p[1] == 2;
++    }
++    static bool IsJoint154(const CTxOut& o) {
++        const auto& p = o.scriptPubKey;
++        return p.size() == 18 && p[0] == OP_8 && p[1] == 16;
++    }
++    static bool IsPQ154(const CTxOut& o) {
++        return IsPrefix154(o) || IsJoint154(o);
++    }
++    static bool IsPQ149(const CTxOut& o) {
++        return IsLongPQ(o) || IsShortPQ(o) || IsChangePQ(o) || IsPQ154(o);
++    }
++    static bool Inherits(const CTransaction& tx) {
++        return tx.vin.size() == 1 && tx.vout.size() == 2 && IsShortPQ(tx.vout[0]) && IsChangePQ(tx.vout[1]);
++    }
++    size_t TailSize() const {
++        if (IsPQ154(out)) return IsPrefix154(out) ? 127 : 129;
++        return IsLongPQ(out) ? 97 : IsShortPQ(out) ? 114 : IsChangePQ(out) ? 129 : 0;
++    }
++    std::vector<unsigned char> PQKey() const {
++        if (!IsPQ149(out) || pq149_tail.size() != TailSize()) return {};
++        if (IsChangePQ(out) || IsJoint154(out)) return pq149_tail;
++        const auto& p = out.scriptPubKey;
++        std::vector<unsigned char> key(p.begin()+2, p.end());
++        key.insert(key.end(), pq149_tail.begin(), pq149_tail.end());
++        return key;
++    }
++    static Coin FromTx(const CTransaction& tx, size_t i, int height, const Coin* parent = nullptr);
++    template <typename Stream> void WriteTail(Stream& s) const {
++        if (!IsPQ149(out)) return;
++        if (pq149_tail.size() != TailSize()) throw std::ios_base::failure("Missing PQ149 key tail");
++        s.write(std::as_bytes(std::span{pq149_tail}));
++    }
++    template <typename Stream> void ReadTail(Stream& s) {
++        pq149_tail.clear();
++        if (!IsPQ149(out)) return;
++        pq149_tail.resize(TailSize());
++        s.read(std::as_writable_bytes(std::span{pq149_tail}));
++    }
++
+     //! whether containing transaction was a coinbase
+     unsigned int fCoinBase : 1;
+ 
+@@ -49,6 +106,7 @@
+ 
+     void Clear() {
+         out.SetNull();
++        std::vector<unsigned char>().swap(pq149_tail);
+         fCoinBase = false;
+         nHeight = 0;
+     }
+@@ -66,6 +124,7 @@
+         uint32_t code = nHeight * uint32_t{2} + fCoinBase;
+         ::Serialize(s, VARINT(code));
+         ::Serialize(s, Using<TxOutCompression>(out));
++        WriteTail(s);
+     }
+ 
+     template<typename Stream>
+@@ -75,6 +134,7 @@
+         nHeight = code >> 1;
+         fCoinBase = code & 1;
+         ::Unserialize(s, Using<TxOutCompression>(out));
++        ReadTail(s);
+     }
+ 
+     /** Either this coin never existed (see e.g. coinEmpty in coins.cpp), or it
+@@ -85,7 +145,7 @@
+     }
+ 
+     size_t DynamicMemoryUsage() const {
+-        return memusage::DynamicUsage(out.scriptPubKey);
++        return memusage::DynamicUsage(out.scriptPubKey) + memusage::DynamicUsage(pq149_tail);
+     }
+ };
+ 
+@@ -553,7 +613,7 @@
+ //! an overwrite.
+ // TODO: pass in a boolean to limit these possible overwrites to known
+ // (pre-BIP34) cases.
+-void AddCoins(CCoinsViewCache& cache, const CTransaction& tx, int nHeight, bool check = false);
++void AddCoins(CCoinsViewCache& cache, const CTransaction& tx, int nHeight, bool check = false, const Coin* parent = nullptr);
+ 
+ //! Utility function to find any unspent output with a given txid.
+ //! This function can be quite expensive because in the event of a transaction
+--- a/src/kernel/coinstats.cpp
++++ b/src/kernel/coinstats.cpp
+@@ -49,6 +49,7 @@
+     ss << outpoint;
+     ss << static_cast<uint32_t>((coin.nHeight << 1) + coin.fCoinBase);
+     ss << coin.out;
++    coin.WriteTail(ss); // Include complete recipient in this lab state digest.
+ }
+ 
+ static void ApplyCoinHash(HashWriter& ss, const COutPoint& outpoint, const Coin& coin)
+--- a/src/policy/policy.cpp
++++ b/src/policy/policy.cpp
+@@ -225,7 +225,9 @@
+ 
+         std::vector<std::vector<unsigned char> > vSolutions;
+         TxoutType whichType = Solver(prev.scriptPubKey, vSolutions);
+-        if (whichType == TxoutType::NONSTANDARD || whichType == TxoutType::WITNESS_UNKNOWN) {
++        // This isolated daemon recognizes the laboratory v7 programs here. PolicyScriptChecks verifies its signature.
++        if (whichType == TxoutType::NONSTANDARD ||
++            (whichType == TxoutType::WITNESS_UNKNOWN && !(tx.vin.size() == 1 && Coin::IsPQ149(prev)))) {
+             // WITNESS_UNKNOWN failures are typically also caught with a policy
+             // flag in the script interpreter, but it can be helpful to catch
+             // this type of NONSTANDARD transaction earlier in transaction
+@@ -306,13 +308,15 @@
+ 
+         // Check policy limits for Taproot spends:
+         // - MAX_STANDARD_TAPSCRIPT_STACK_ITEM_SIZE limit for stack item size
+-        // - No annexes
++        // - Only the PQ-150 regtest entry can use an annex
+         if (witnessversion == 1 && witnessprogram.size() == WITNESS_V1_TAPROOT_SIZE && !p2sh) {
+             // Taproot spend (non-P2SH-wrapped, version 1, witness program size 32; see BIP 341)
+             std::span stack{tx.vin[i].scriptWitness.stack};
+             if (stack.size() >= 2 && !stack.back().empty() && stack.back()[0] == ANNEX_TAG) {
+-                // Annexes are nonstandard as long as no semantics are defined for them.
+-                return false;
++                // PQ-150 local policy: only this signed v7 funding annex has semantics here.
++                if (tx.vin.size() != 1 || tx.vout.size() != 1 || !Coin::IsLongPQ(tx.vout[0]) ||
++                    stack.size() != 2 || stack[0].size() != 64 || stack[1].size() != 98) return false;
++                SpanPopBack(stack);
+             }
+             if (stack.size() >= 2) {
+                 // Script path spend (2 or more stack elements after removing optional annex)
+--- /dev/null
++++ b/src/pq149.h
+@@ -0,0 +1,158 @@
++// PQ-151 exits, PQ-150 entry and PQ-149 payments. Dedicated isolated regtest build. No key generation or signing.
++// PQ-153 adds exactly two split profiles, inherited and explicit change.
++#ifndef BITCOIN_PQ149_H
++#define BITCOIN_PQ149_H
++#include <coins.h>
++#include <crypto/sha256.h>
++#include <array>
++#include <streams.h>
++#include <algorithm>
++#include <optional>
++#include <string>
++#include <vector>
++
++extern "C" int pq149_verify(const unsigned char*, const unsigned char*, const unsigned char*);
++
++extern "C" int pq151_exit_verify(const unsigned char*, const unsigned char*, const unsigned char*, size_t);
++
++namespace pq149 {
++// nullopt: unrelated. Empty string: valid. Otherwise a consensus reject reason.
++inline std::optional<std::string> Check(const CTransaction& tx, const CCoinsViewCache& view, int height)
++{
++    const auto marked = std::count_if(tx.vout.begin(), tx.vout.end(), Coin::IsPQ149);
++    if (tx.IsCoinBase()) {
++        if (!marked) return std::nullopt;
++        return "bad-pq150-coinbase";
++    }
++    const bool spends = std::any_of(tx.vin.begin(), tx.vin.end(), [&](const CTxIn& in) {
++        return Coin::IsPQ149(view.AccessCoin(in.prevout).out);
++    });
++    if (!spends && !marked) return std::nullopt;
++    // Ordinary funding is authorized exclusively by Core's native script checks.
++    // These checks enforce the entry format and that signatures bind the new key.
++    if (!spends) {
++        if (marked != 1 || tx.vin.size() != 1 || !Coin::IsLongPQ(tx.vout[0]) ||
++            tx.version != 2 || !tx.vin[0].scriptSig.empty() || tx.vout[0].nValue <= 0 ||
++            Coin::FromTx(tx, 0, height).pq149_tail.size() != 97) return "bad-pq150-entry";
++        const auto& in = tx.vin[0];
++        const auto& w = in.scriptWitness.stack;
++        const auto& prev = view.AccessCoin(in.prevout).out.scriptPubKey;
++        if (w.size() != 2) return "bad-pq150-stack";
++        if (prev.size() == 22 && prev[0] == OP_0 && prev[1] == 20) {
++            if (tx.vout.size() != 2 || w[0].empty() || w[0].back() != 1 ||
++                w[1].size() != 33 || (w[1][0] != 2 && w[1][0] != 3)) return "bad-pq150-p2wpkh";
++        } else if (prev.size() == 34 && prev[0] == OP_1 && prev[1] == 32) {
++            if (tx.vout.size() != 1 || w[0].size() != 64 || w[1].size() != 98 ||
++                w[1][0] != ANNEX_TAG) return "bad-pq150-taproot";
++        } else {
++            return "bad-pq150-source";
++        }
++        return "";
++    }
++    if (tx.vin.size() != 1 || tx.vout.empty() || tx.vout.size() > 2 ||
++        tx.version != 2 || !tx.vin[0].scriptSig.empty() || tx.vout[0].nValue <= 0) return "bad-pq149-profile";
++    const auto& in = tx.vin.front();
++    const auto& w = in.scriptWitness.stack;
++    const Coin& prev = view.AccessCoin(in.prevout);
++    const auto key = prev.PQKey();
++    if (key.size() != 129) return "bad-pq149-state";
++    if (tx.vout.size() == 2 && (Coin::IsPQ154(tx.vout[0]) || Coin::IsPQ154(tx.vout[1]))) {
++        const bool prefix = Coin::IsPrefix154(tx.vout[0]) && Coin::IsPrefix154(tx.vout[1]);
++        const bool joint = Coin::IsJoint154(tx.vout[0]) && Coin::IsJoint154(tx.vout[1]);
++        if ((!prefix && !joint) || marked != 2 || tx.vout[1].nValue <= 0) return "bad-pq154-shape";
++        const size_t tail = prefix ? 127U : 129U;
++        if (w.size() != 3 || w[0].size() != tail || w[1].size() != tail || w[2].size() != 306) return "bad-pq154-witness";
++        const auto first = Coin::FromTx(tx, 0, height).PQKey();
++        const auto second = Coin::FromTx(tx, 1, height).PQKey();
++        if (first.size() != 129 || second.size() != 129 || first == second ||
++            first == key || second == key) return "bad-pq154-keys";
++        if (joint) {
++            static constexpr unsigned char tag[] = {'P','Q','1','5','4','K','E','Y'};
++            std::array<unsigned char, CSHA256::OUTPUT_SIZE> digest;
++            CSHA256{}.Write(tag, sizeof(tag)).Write(first.data(), first.size())
++                     .Write(second.data(), second.size()).Finalize(digest.data());
++            if (!std::equal(digest.begin(), digest.begin()+16, tx.vout[0].scriptPubKey.begin()+2) ||
++                !std::equal(digest.begin()+16, digest.end(), tx.vout[1].scriptPubKey.begin()+2))
++                return "bad-pq154-pair";
++        }
++        std::vector<unsigned char> data{'P','Q','1','5','4'};
++        if (prefix) data.insert(data.end(), {'P','F','1'});
++        else data.insert(data.end(), {'J','T','1'});
++        data.insert(data.end(), 32, 0x42);
++        data.insert(data.end(), {0, 1, 5, 4});
++        data.insert(data.end(), key.begin(), key.end());
++        VectorWriter writer{data, data.size()};
++        writer << prev.out.nValue << TX_NO_WITNESS(tx);
++        data.insert(data.end(), first.begin(), first.end());
++        data.insert(data.end(), second.begin(), second.end());
++        if (data.size() != (prefix ? 516U : 544U)) return "bad-pq154-format";
++        if (pq151_exit_verify(key.data(), w[2].data(), data.data(), data.size()) != 1) return "bad-pq154-sqisign";
++        return "";
++    }
++    if (tx.vout.size() == 2) {
++        const bool inherit = Coin::Inherits(tx);
++        const bool fresh = Coin::IsLongPQ(tx.vout[0]) && Coin::IsLongPQ(tx.vout[1]);
++        if ((!inherit && !fresh) || marked != 2 || tx.vout[1].nValue <= 0) return "bad-pq153-shape";
++        if (inherit && (w.size() != 2 || w[0].size() != 114 || w[1].size() != 306)) return "bad-pq153-witness";
++        if (fresh && (w.size() != 3 || w[0].size() != 97 || w[1].size() != 97 || w[2].size() != 306)) return "bad-pq153-witness";
++        const auto recipient = Coin::FromTx(tx, 0, height, &prev).PQKey();
++        const auto change = Coin::FromTx(tx, 1, height, &prev).PQKey();
++        if (recipient.size() != 129 || change.size() != 129 || recipient == change ||
++            (inherit ? change != key : change == key)) return "bad-pq153-keys";
++        // PQ153IN1 commits to the source key, which is also the change key.
++        // PQ153EX1 commits to a second, explicit change key.
++        std::vector<unsigned char> data{'P','Q','1','5','3'};
++        if (inherit) data.insert(data.end(), {'I','N','1'});
++        else data.insert(data.end(), {'E','X','1'});
++        data.insert(data.end(), 32, 0x42);
++        data.insert(data.end(), {0, 1, 5, 3});
++        data.insert(data.end(), key.begin(), key.end());
++        VectorWriter writer{data, data.size()};
++        writer << prev.out.nValue << TX_NO_WITNESS(tx);
++        data.insert(data.end(), recipient.begin(), recipient.end());
++        if (fresh) data.insert(data.end(), change.begin(), change.end());
++        if (data.size() != (inherit ? 400U : 576U)) return "bad-pq153-format";
++        if (pq151_exit_verify(key.data(), w.back().data(), data.data(), data.size()) != 1) return "bad-pq153-sqisign";
++        return "";
++    }
++    if (marked && !Coin::IsLongPQ(tx.vout[0])) return "bad-pq153-unpaired";
++    const auto& next = tx.vout[0].scriptPubKey;
++    const bool p2wpkh = next.size() == 22 && next[0] == OP_0 && next[1] == 20;
++    const bool p2tr = next.size() == 34 && next[0] == OP_1 && next[1] == 32;
++    if (marked == 0) {
++        if (!p2wpkh && !p2tr) return "bad-pq151-destination";
++        if (w.size() != 1 || w[0].size() != 306) return "bad-pq151-witness";
++    } else if (w.size() != 2 || w[0].size() != 97 || w[1].size() != 306) {
++        return "bad-pq149-witness";
++    }
++    if (marked == 0) {
++        // The conventional recipient is already fully encoded by the transaction output.
++        // Commit to its exact script, amount, fee context and outpoint with a distinct tag.
++        std::vector<unsigned char> data{'P','Q','1','5','1','E','X','1'};
++        data.reserve(275);
++        data.insert(data.end(), 32, 0x42);
++        data.insert(data.end(), {0, 1, 5, 1});
++        data.insert(data.end(), key.begin(), key.end());
++        VectorWriter writer{data, data.size()};
++        writer << prev.out.nValue << TX_NO_WITNESS(tx);
++        if (key.size() != 129 || data.size() != (p2wpkh ? 263U : 275U)) return "bad-pq151-format";
++        if (pq151_exit_verify(key.data(), w[0].data(), data.data(), data.size()) != 1) return "bad-pq151-sqisign";
++        return "";
++    }
++
++    // PQ-148 signed preimage. Use Core's own amount and stripped transaction serialization.
++    std::vector<unsigned char> msg{'P','Q','1','4','8','T','X','1'};
++    msg.reserve(404);
++    msg.insert(msg.end(), 32, 0x42);
++    msg.insert(msg.end(), {0, 1, 4, 7});
++    msg.insert(msg.end(), key.begin(), key.end());
++    VectorWriter writer{msg, msg.size()};
++    writer << prev.out.nValue << TX_NO_WITNESS(tx);
++    msg.insert(msg.end(), next.begin()+2, next.end());
++    msg.insert(msg.end(), w.front().begin(), w.front().end());
++    if (key.size() != 129 || msg.size() != 404) return "bad-pq149-format";
++    if (pq149_verify(key.data(), w[1].data(), msg.data()) != 1) return "bad-pq149-sqisign";
++    return "";
++}
++} // namespace pq149
++#endif
+--- a/src/rpc/blockchain.cpp
++++ b/src/rpc/blockchain.cpp
+@@ -1202,6 +1202,7 @@
+                     {RPCResult::Type::STR, "type", "The type, eg pubkeyhash"},
+                     {RPCResult::Type::STR, "address", /*optional=*/true, "The Bitcoin address (only if a well-defined address exists)"},
+                 }},
++                {RPCResult::Type::STR_HEX, "pq149tail", /*optional=*/true, "Regtest SQIsign III key suffix"},
+                 {RPCResult::Type::BOOL, "coinbase", "Coinbase or not"},
+             }},
+         },
+@@ -1252,6 +1253,7 @@
+     UniValue o(UniValue::VOBJ);
+     ScriptToUniv(coin->out.scriptPubKey, /*out=*/o, /*include_hex=*/true, /*include_address=*/true);
+     ret.pushKV("scriptPubKey", std::move(o));
++    if (Coin::IsPQ149(coin->out)) ret.pushKV("pq149tail", HexStr(coin->pq149_tail));
+     ret.pushKV("coinbase", static_cast<bool>(coin->fCoinBase));
+ 
+     return ret;
+--- a/src/txmempool.cpp
++++ b/src/txmempool.cpp
+@@ -535,8 +535,10 @@
+         CAmount txfee = 0;
+         assert(!tx.IsCoinBase());
+         assert(Consensus::CheckTxInputs(tx, dummy_state, mempoolDuplicate, spendheight, txfee));
++        Coin parent;
++        if (Coin::Inherits(tx)) parent = mempoolDuplicate.AccessCoin(tx.vin[0].prevout);
+         for (const auto& input: tx.vin) mempoolDuplicate.SpendCoin(input.prevout);
+-        AddCoins(mempoolDuplicate, tx, std::numeric_limits<int>::max());
++        AddCoins(mempoolDuplicate, tx, std::numeric_limits<int>::max(), false, &parent);
+     }
+     for (auto it = mapNextTx.cbegin(); it != mapNextTx.cend(); it++) {
+         indexed_transaction_set::const_iterator it2 = it->second;
+@@ -753,7 +755,12 @@
+     CTransactionRef ptx = mempool.get(outpoint.hash);
+     if (ptx) {
+         if (outpoint.n < ptx->vout.size()) {
+-            Coin coin(ptx->vout[outpoint.n], MEMPOOL_HEIGHT, false);
++            std::optional<Coin> parent;
++            if (outpoint.n == 1 && Coin::Inherits(*ptx)) {
++                parent = GetCoin(ptx->vin[0].prevout);
++                if (!parent || parent->PQKey().size() != 129) return std::nullopt;
++            }
++            Coin coin = Coin::FromTx(*ptx, outpoint.n, MEMPOOL_HEIGHT, parent ? &*parent : nullptr);
+             m_non_base_coins.emplace(outpoint);
+             return coin;
+         }
+@@ -764,8 +771,10 @@
+ 
+ void CCoinsViewMemPool::PackageAddTransaction(const CTransactionRef& tx)
+ {
++    std::optional<Coin> parent;
++    if (Coin::Inherits(*tx)) parent = GetCoin(tx->vin[0].prevout);
+     for (unsigned int n = 0; n < tx->vout.size(); ++n) {
+-        m_temp_added.emplace(COutPoint(tx->GetHash(), n), Coin(tx->vout[n], MEMPOOL_HEIGHT, false));
++        m_temp_added.emplace(COutPoint(tx->GetHash(), n), Coin::FromTx(*tx, n, MEMPOOL_HEIGHT, parent ? &*parent : nullptr));
+         m_non_base_coins.emplace(tx->GetHash(), n);
+     }
+ }
+--- a/src/undo.h
++++ b/src/undo.h
+@@ -29,6 +29,7 @@
+             ::Serialize(s, (unsigned char)0);
+         }
+         ::Serialize(s, Using<TxOutCompression>(txout.out));
++        txout.WriteTail(s);
+     }
+ 
+     template<typename Stream>
+@@ -45,6 +46,7 @@
+             ::Unserialize(s, VARINT(nVersionDummy));
+         }
+         ::Unserialize(s, Using<TxOutCompression>(txout.out));
++        txout.ReadTail(s);
+     }
+ };
+ 
+--- a/src/validation.cpp
++++ b/src/validation.cpp
+@@ -37,6 +37,7 @@
+ #include <policy/settings.h>
+ #include <policy/truc_policy.h>
+ #include <pow.h>
++#include <pq149.h>
+ #include <primitives/block.h>
+ #include <primitives/transaction.h>
+ #include <random.h>
+@@ -1143,7 +1144,18 @@
+     const CTransaction& tx = *ws.m_ptx;
+     TxValidationState& state = ws.m_state;
+ 
+-    constexpr script_verify_flags scriptVerifyFlags = STANDARD_SCRIPT_VERIFY_FLAGS;
++    script_verify_flags scriptVerifyFlags = STANDARD_SCRIPT_VERIFY_FLAGS;
++    if (m_active_chainstate.m_chainman.GetParams().GetChainType() == ChainType::REGTEST) {
++        const auto result = pq149::Check(tx, m_view, m_active_chainstate.m_chain.Height() + 1);
++        if (result) {
++            if (!result->empty()) return state.Invalid(TxValidationResult::TX_CONSENSUS, *result);
++            if (Coin::IsPQ149(m_view.AccessCoin(tx.vin[0].prevout).out)) {
++                // A verified SQIsign input. Conventional funding keeps all script flags.
++                scriptVerifyFlags &= ~SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM;
++                LogInfo("PQ154 Mempool SQIsign-III tx=%s", tx.GetHash().ToString());
++            }
++        }
++    }
+ 
+     // Check input scripts and signatures.
+     // This is done last to help prevent CPU exhaustion denial-of-service attacks.
+@@ -2012,7 +2024,7 @@
+         }
+     }
+     // add outputs
+-    AddCoins(inputs, tx, nHeight);
++    AddCoins(inputs, tx, nHeight, false, txundo.vprevout.empty() ? nullptr : &txundo.vprevout.front());
+ }
+ 
+ std::optional<std::pair<ScriptError, std::string>> CScriptCheck::operator()() {
+@@ -2212,6 +2224,11 @@
+         bool is_coinbase = tx.IsCoinBase();
+         bool is_bip30_exception = (is_coinbase && !fEnforceBIP30);
+ 
++        const Coin* parent{nullptr};
++        if (Coin::Inherits(tx)) {
++            if (i == 0 || blockUndo.vtxundo[i-1].vprevout.size() != 1) return DISCONNECT_FAILED;
++            parent = &blockUndo.vtxundo[i-1].vprevout.front();
++        }
+         // Check that all outputs are available and match the outputs in the block itself
+         // exactly.
+         for (size_t o = 0; o < tx.vout.size(); o++) {
+@@ -2219,7 +2236,9 @@
+                 COutPoint out(hash, o);
+                 Coin coin;
+                 bool is_spent = view.SpendCoin(out, &coin);
+-                if (!is_spent || tx.vout[o] != coin.out || pindex->nHeight != coin.nHeight || is_coinbase != coin.fCoinBase) {
++                if (!is_spent || tx.vout[o] != coin.out ||
++                    (Coin::IsPQ149(coin.out) && coin.pq149_tail != Coin::FromTx(tx, o, pindex->nHeight, parent).pq149_tail) ||
++                    pindex->nHeight != coin.nHeight || is_coinbase != coin.fCoinBase) {
+                     if (!is_bip30_exception) {
+                         fClean = false; // transaction output mismatch
+                     }
+@@ -2564,6 +2583,20 @@
+             }
+         }
+ 
++        // Mandatory, including replays, independent of fScriptChecks or mempool admission.
++        if (params.GetChainType() == ChainType::REGTEST) {
++            if (const auto result = pq149::Check(tx, view, pindex->nHeight)) {
++                const bool funding = !tx.IsCoinBase() && !Coin::IsPQ149(view.AccessCoin(tx.vin[0].prevout).out);
++                LogInfo("PQ154 ConnectBlock height=%d block=%s tx=%s result=%s",
++                        pindex->nHeight, block_hash.ToString(), tx.GetHash().ToString(),
++                        result->empty() ? (funding ? "entry-format" : "ok") : result->c_str());
++                if (!result->empty()) {
++                    state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, *result);
++                    break;
++                }
++            }
++        }
++
+         // GetTransactionSigOpCost counts 3 types of sigops:
+         // * legacy (always)
+         // * p2sh (when P2SH enabled in flags and excludes coinbase)
+@@ -4806,14 +4839,25 @@
+         return false;
+     }
+ 
+-    for (const CTransactionRef& tx : block.vtx) {
++    // A replay can start from a partially flushed coins database. Recover the
++    // inherited key from block undo, even when the input is already absent.
++    CBlockUndo undo;
++    for (size_t i = 0; i < block.vtx.size(); ++i) {
++        const auto& tx = block.vtx[i];
++        const Coin* parent{nullptr};
++        if (Coin::Inherits(*tx)) {
++            if (undo.vtxundo.empty() && !m_blockman.ReadBlockUndo(undo, *pindex)) return false;
++            if (i == 0 || i > undo.vtxundo.size() || undo.vtxundo[i-1].vprevout.size() != 1) return false;
++            parent = &undo.vtxundo[i-1].vprevout.front();
++            if (parent->PQKey().size() != 129) return false;
++        }
+         if (!tx->IsCoinBase()) {
+             for (const CTxIn &txin : tx->vin) {
+                 inputs.SpendCoin(txin.prevout);
+             }
+         }
+         // Pass check = true as every addition may be an overwrite.
+-        AddCoins(inputs, *tx, pindex->nHeight, true);
++        AddCoins(inputs, *tx, pindex->nHeight, true, parent);
+     }
+     return true;
+ }

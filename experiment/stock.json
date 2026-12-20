@@ -1,0 +1,75 @@
+{
+  "acceptnonstdtxn": false,
+  "bitcoind_sha256": "02e4491d63427e7a92a6b52e0686d5cb2ae530f403465027f97568d414fdb6db",
+  "blocks_submitted": 104,
+  "confirmed_spends": 5,
+  "final_muhash": "e0577a3967a01d7639844fc13cae7c2d7018798b9fcd25a5af62b636a850851a",
+  "final_outputs": 5,
+  "final_sat": 973000,
+  "final_spends": [
+    {
+      "allowed": true,
+      "fee_sat": 1000,
+      "input_type": "P2WPKH",
+      "output_sat": 97000,
+      "prev_txid": "854056a2d730313b1c6a79adb3a010bf85b1d85d225538186988f1ba8c02b312",
+      "txid": "80e63c919f6d24fdea77a8809e7a1bce7bd3875842fd60f3ce675600cacc7255",
+      "vsize": 110,
+      "weight": 438
+    },
+    {
+      "allowed": true,
+      "fee_sat": 1000,
+      "input_type": "P2TR",
+      "output_sat": 147000,
+      "prev_txid": "986d1acea2b66e2e8154fd4dce868ced4f8bb5e17ec9f99a1ca31051996a4d41",
+      "txid": "4dc130be6f671528b64c983d775bca4519719c4b4c3d99bb502cf2035c668f99",
+      "vsize": 111,
+      "weight": 444
+    },
+    {
+      "allowed": true,
+      "fee_sat": 1000,
+      "input_type": "P2WPKH",
+      "output_sat": 197000,
+      "prev_txid": "368287370597d1a17202703d0355d8525203eebbb51dbc7239f1afb3b377f352",
+      "txid": "25090dbf579641f7bd358f42959df45dd8e9c34e9266be83863f31062ec1ad0d",
+      "vsize": 110,
+      "weight": 438
+    },
+    {
+      "allowed": true,
+      "fee_sat": 1000,
+      "input_type": "P2TR",
+      "output_sat": 247000,
+      "prev_txid": "329a63217af7058e989aa42d1eb4f0ce89e5c0d8f414f3c34d54640371c1e2a8",
+      "txid": "3df37a2013757caa9e8b6da7e8626151fa2529cc983df65bfe46463af38a1228",
+      "vsize": 111,
+      "weight": 444
+    },
+    {
+      "allowed": true,
+      "fee_sat": 1000,
+      "input_type": "P2WPKH",
+      "output_sat": 285000,
+      "prev_txid": "1cb975b009f9270779451d6bd4e480c6ff00f6523fc2003da768b462a592c182",
+      "txid": "49bb08552d3cffc97fb6cc8e3891e12d05b5d6419f844cfc31889b0d47cdd1eb",
+      "vsize": 110,
+      "weight": 437
+    }
+  ],
+  "final_tip": "2043591c2450cc7ded3ab26d54f5c2608200b0201fcf0afc7a99191b74fa2a96",
+  "matches_A_and_B": true,
+  "network": "regtest",
+  "p2p": false,
+  "sqisign_enforced": false,
+  "stage_tips": [
+    "2af84097a9cf02174cbd1aec66f808ede7d891704d824ecba852670405596e50",
+    "7aa46abb81fde60503641b42ca9e60880a17512bf3d8178c5a03eb46dcc6b544",
+    "25ff926fcac933e6d73d08e1d8d582e418f58c8d6276582819fe45713fb05cc0",
+    "2043591c2450cc7ded3ab26d54f5c2608200b0201fcf0afc7a99191b74fa2a96"
+  ],
+  "verifychain_4_0": true,
+  "version": "/Satoshi:31.3.0/",
+  "wallet": false
+}

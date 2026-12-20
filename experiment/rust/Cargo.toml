@@ -1,0 +1,14 @@
+[package]
+name = "pq154"
+edition = "2021"
+version = "1.0.0"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+sqisign-verify = { version = "=0.7.0", default-features = false }
+
+[profile.release]
+panic = "unwind"
